@@ -165,3 +165,32 @@ setInterval(() => {
 }, 100);
 
 console.log(`Server started on ${PORT} | bots=${BOT_COUNT}, minHumans=${MIN_HUMANS}, maxHumans=${MAX_HUMANS}`);
+// При JOIN:
+const inProgress = phase === 'BUS' || phase === 'IN_MATCH';
+const safeName = validateNick(msg.name) || `Player_${id.slice(-4)}`;
+clients.set(id, { id, ws, name: safeName, alive: !inProgress, spectator: inProgress, x: 0, y: 0, z: 0, yaw: 0 });
+ws.send(JSON.stringify({ type: 'WELCOME', id }));
+ws.send(JSON.stringify({ type: 'NICKNAME_RESULT', ok: true, name: safeName }));
+broadcast({ type: 'PLAYER_JOINED', id, name: safeName, spectator: inProgress });
+broadcastRoomState();
+
+// При LEAVE_ROOM / close (только этот игрок):
+const leaving = clients.get(id);
+clients.delete(id);
+if (leaving) {
+  broadcast({ type: 'PLAYER_LEFT', id, name: leaving.name });
+  broadcastRoomState();
+}
+
+// При PLAYER_WON (победа одного игрока -> 5 сек отсчёт -> авто-возврат в PRE_MATCH):
+if (!victoryTimer) {
+  phase = 'VICTORY_RESET';
+  broadcast({ type: 'MATCH_VICTORY', winnerName: winner.name, resetIn: 5 });
+  victoryTimer = setTimeout(() => {
+    victoryTimer = null;
+    phase = 'PRE_MATCH';
+    countdown = 15;
+    for (const p of clients.values()) { p.alive = true; p.spectator = false; }
+    broadcastRoomState();
+  }, 5000);
+}
