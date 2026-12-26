@@ -8,6 +8,9 @@ const MIN_HUMANS_TO_START = 5;
 const BOT_COUNT = 10;
 const PRE_MATCH_COUNTDOWN = 15;
 const VICTORY_RESET_SECONDS = 5;
+const DAY_CYCLE_SECONDS = 240; // полный цикл день -> закат -> ночь
+
+const TIME_MODES = ['DAY', 'SUNSET', 'NIGHT'];
 
 const LEET_MAP = {
   '0': 'o', '1': 'i', '3': 'e', '4': 'a', '@': 'a',
@@ -46,14 +49,6 @@ function sanitizeNick(raw, id) {
   return cleaned;
 }
 
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify({ ok: true, phase, humans: clients.size, bots: bots.length }));
-});
-
-const wss = new WebSocketServer({ server });
-
-/** @type {Map<string, any>} */
 const clients = new Map();
 
 const bots = Array.from({ length: BOT_COUNT }, (_, i) => ({
@@ -72,17 +67,16 @@ const bots = Array.from({ length: BOT_COUNT }, (_, i) => ({
 let phase = 'PRE_MATCH'; // PRE_MATCH | COUNTDOWN | BUS | IN_MATCH | VICTORY_RESET
 let countdown = PRE_MATCH_COUNTDOWN;
 let matchSeed = Date.now();
+let matchStartedAt = null;
 let victoryTimer = null;
+let dayProgress = 0; // 0..1
+let timeIndex = 0;
 
-function broadcast(payload) {
-  const raw = JSON.stringify(payload);
-  for (const client of clients.values()) {
-    if (client.ws && client.ws.readyState === 1) {
-      try {
-        client.ws.send(raw);
-      } catch {}
-    }
-  }
+function updateServerTime(dtSeconds) {
+  dayProgress = (dayProgress + dtSeconds / DAY_CYCLE_SECONDS) % 1;
+  if (dayProgress < 0.55) timeIndex = 0;       // DAY
+  else if (dayProgress < 0.8) timeIndex = 1;  // SUNSET
+  else timeIndex = 2;                         // NIGHT
 }
 
 function serializePlayers() {
@@ -101,20 +95,41 @@ function serializePlayers() {
   return [...humans, ...bots];
 }
 
-function broadcastRoomState() {
-  const humanCount = clients.size;
-  const payload = {
+function getRoomStatePayload() {
+  const matchElapsedSec =
+    (phase === 'BUS' || phase === 'IN_MATCH') && matchStartedAt
+      ? Math.floor((Date.now() - matchStartedAt) / 1000)
+      : 0;
+
+  return {
     type: 'ROOM_STATE',
     phase,
     countdown: phase === 'COUNTDOWN' ? countdown : null,
-    humanCount,
+    timeOfDay: TIME_MODES[timeIndex],
+    dayProgress: Number(dayProgress.toFixed(4)),
+    matchElapsedSec,
+    humanCount: clients.size,
     botCount: bots.length,
     minHumans: MIN_HUMANS_TO_START,
     maxHumans: MAX_HUMANS,
     matchSeed,
     players: serializePlayers(),
   };
-  broadcast(payload);
+}
+
+function broadcast(payload) {
+  const raw = JSON.stringify(payload);
+  for (const client of clients.values()) {
+    if (client.ws && client.ws.readyState === 1) {
+      try {
+        client.ws.send(raw);
+      } catch {}
+    }
+  }
+}
+
+function broadcastRoomState() {
+  broadcast(getRoomStatePayload());
 }
 
 function resetBotsForMatch() {
@@ -138,11 +153,25 @@ function removeClient(id, reason = 'CLOSE') {
   broadcastRoomState();
 }
 
-// Тик лобби и отсчёта старта (от 5 живых игроков)
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(
+    JSON.stringify({
+      ok: true,
+      phase,
+      timeOfDay: TIME_MODES[timeIndex],
+      humans: clients.size,
+      bots: bots.length,
+    })
+  );
+});
+
+const wss = new WebSocketServer({ server });
+
+// Тик лобби и старта матча
 setInterval(() => {
-  const humanCount = clients.size;
   if (phase === 'PRE_MATCH') {
-    if (humanCount >= MIN_HUMANS_TO_START) {
+    if (clients.size >= MIN_HUMANS_TO_START) {
       phase = 'COUNTDOWN';
       countdown = PRE_MATCH_COUNTDOWN;
       broadcastRoomState();
@@ -151,7 +180,7 @@ setInterval(() => {
   }
 
   if (phase === 'COUNTDOWN') {
-    if (humanCount < MIN_HUMANS_TO_START) {
+    if (clients.size < MIN_HUMANS_TO_START) {
       phase = 'PRE_MATCH';
       countdown = PRE_MATCH_COUNTDOWN;
       broadcastRoomState();
@@ -161,6 +190,7 @@ setInterval(() => {
     if (countdown <= 0) {
       phase = 'BUS';
       matchSeed = Date.now();
+      matchStartedAt = Date.now();
       resetBotsForMatch();
       for (const p of clients.values()) {
         p.alive = true;
@@ -180,20 +210,11 @@ setInterval(() => {
   }
 }, 1000);
 
-// Лёгкая синхронизация координат раз в 100 мс
+// Единое время суток и рассылка мира в предматче и в бою
 setInterval(() => {
+  updateServerTime(0.1);
   if (clients.size === 0) return;
-  broadcast({
-    type: 'ROOM_STATE',
-    phase,
-    countdown: phase === 'COUNTDOWN' ? countdown : null,
-    humanCount: clients.size,
-    botCount: bots.length,
-    minHumans: MIN_HUMANS_TO_START,
-    maxHumans: MAX_HUMANS,
-    matchSeed,
-    players: serializePlayers(),
-  });
+  broadcastRoomState();
 }, 100);
 
 wss.on('connection', (ws, req) => {
@@ -279,6 +300,7 @@ wss.on('connection', (ws, req) => {
     if (msg.type === 'PLAYER_WON' && !victoryTimer) {
       const winner = clients.get(msg.winnerId) || player;
       phase = 'VICTORY_RESET';
+      matchStartedAt = null;
       console.log('[VICTORY]', winner.name, 'reset in', VICTORY_RESET_SECONDS, 's');
       broadcast({
         type: 'MATCH_VICTORY',
@@ -321,5 +343,5 @@ wss.on('connection', (ws, req) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`[SERVER] Listening on port ${PORT}`);
+  console.log(`Server started on ${PORT} | bots=${bots.length}, minHumans=${MIN_HUMANS_TO_START}, maxHumans=${MAX_HUMANS}`);
 });
