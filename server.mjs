@@ -194,3 +194,24 @@ if (!victoryTimer) {
     broadcastRoomState();
   }, 5000);
 }
+wss.on('connection', (ws, req) => {
+  const id = crypto.randomUUID().slice(0, 8);
+  console.log('[WS OPEN]', id, req.headers['x-forwarded-for'] || '');
+
+  ws.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(String(raw)); } catch { return; }
+
+    if (msg.type === 'JOIN') {
+      const player = clients.get(id);
+      console.log('[JOIN]', id, player?.name, 'humans:', clients.size);
+    }
+    if (msg.type === 'LEAVE_ROOM') {
+      console.log('[LEAVE]', id, 'humans:', clients.size);
+    }
+  });
+
+  ws.on('close', (code) => {
+    console.log('[WS CLOSE]', id, 'code:', code, 'humans:', clients.size);
+  });
+});
