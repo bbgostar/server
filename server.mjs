@@ -1,217 +1,325 @@
+import http from 'http';
+import crypto from 'crypto';
 import { WebSocketServer } from 'ws';
 
-const PORT = process.env.PORT || 8080;
+const PORT = Number(process.env.PORT || 10000);
+const MAX_HUMANS = 30;
+const MIN_HUMANS_TO_START = 5;
 const BOT_COUNT = 10;
-const MIN_HUMANS = 5;       // минимум живых игроков для отсчёта
-const MAX_HUMANS = 30;       // лимит живых игроков в комнате
-const COUNTDOWN_SEC = 15;
+const PRE_MATCH_COUNTDOWN = 15;
+const VICTORY_RESET_SECONDS = 5;
 
-const wss = new WebSocketServer({ port: PORT });
-const humans = new Map(); // id -> { ws, data }
+const LEET_MAP = {
+  '0': 'o', '1': 'i', '3': 'e', '4': 'a', '@': 'a',
+  '$': 's', '5': 's', '7': 't', '!': 'i', 'ё': 'е',
+};
 
-// 10 ботов в пре-лобби (не занимают слоты живых игроков)
+const BLOCKED_ROOTS = [
+  'хуй', 'пизд', 'ебан', 'ебат', 'ебл', 'бляд', 'блят', 'мудак', 'мудил',
+  'долбоеб', 'долбоёб', 'шлюх', 'гандон', 'сук', 'сучк', 'pidor', 'fuck',
+  'shit', 'bitch', 'cunt', 'nigger', 'faggot', 'whore', 'slut', 'retard',
+  'nazi', 'hitler', 'зек', 'ауе',
+];
+
+function sanitizeNick(raw, id) {
+  const cleaned = String(raw || '')
+    .replace(/[^\p{L}\p{N}_\- ]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 16);
+
+  if (cleaned.length < 2) {
+    return `Player_${String(id).slice(-4).toUpperCase()}`;
+  }
+
+  const normalized = cleaned
+    .toLowerCase()
+    .split('')
+    .map((c) => LEET_MAP[c] ?? c)
+    .join('')
+    .replace(/[^a-zа-я0-9]/gi, '')
+    .replace(/(.)\1+/g, '$1');
+
+  if (BLOCKED_ROOTS.some((r) => normalized.includes(r))) {
+    return `Player_${String(id).slice(-4).toUpperCase()}`;
+  }
+  return cleaned;
+}
+
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({ ok: true, phase, humans: clients.size, bots: bots.length }));
+});
+
+const wss = new WebSocketServer({ server });
+
+/** @type {Map<string, any>} */
+const clients = new Map();
+
 const bots = Array.from({ length: BOT_COUNT }, (_, i) => ({
   id: `bot_${i + 1}`,
   name: `Bot_${i + 1}`,
   isBot: true,
-  x: (Math.random() - 0.5) * 30,
+  alive: true,
+  spectator: false,
+  x: (i - BOT_COUNT / 2) * 3,
   y: 0,
-  z: (Math.random() - 0.5) * 30,
-  yaw: Math.random() * Math.PI * 2,
+  z: 0,
+  yaw: 0,
   emote: null,
 }));
 
-let phase = 'PRE_MATCH'; // 'PRE_MATCH' | 'COUNTDOWN' | 'BUS'
-let countdown = COUNTDOWN_SEC;
-let timer = null;
+let phase = 'PRE_MATCH'; // PRE_MATCH | COUNTDOWN | BUS | IN_MATCH | VICTORY_RESET
+let countdown = PRE_MATCH_COUNTDOWN;
+let matchSeed = Date.now();
+let victoryTimer = null;
 
-function broadcast(data) {
-  const raw = JSON.stringify(data);
-  for (const { ws } of humans.values()) {
-    if (ws.readyState === 1) ws.send(raw);
+function broadcast(payload) {
+  const raw = JSON.stringify(payload);
+  for (const client of clients.values()) {
+    if (client.ws && client.ws.readyState === 1) {
+      try {
+        client.ws.send(raw);
+      } catch {}
+    }
   }
 }
 
-function getPlayersList() {
-  const humanList = Array.from(humans.values()).map((p) => p.data);
-  return [...humanList, ...bots];
+function serializePlayers() {
+  const humans = Array.from(clients.values()).map((p) => ({
+    id: p.id,
+    name: p.name,
+    isBot: false,
+    alive: p.alive,
+    spectator: p.spectator,
+    x: p.x,
+    y: p.y,
+    z: p.z,
+    yaw: p.yaw,
+    emote: p.emote,
+  }));
+  return [...humans, ...bots];
 }
 
-function sendState() {
-  const list = getPlayersList();
-  const humanCount = humans.size;
-  const botCount = bots.length;
-
-  broadcast({
+function broadcastRoomState() {
+  const humanCount = clients.size;
+  const payload = {
     type: 'ROOM_STATE',
     phase,
-    countdown,
-    onlineCount: list.length,       // всего в лобби (люди + боты)
-    humanCount,                   // сколько живых игроков
-    botCount,                     // сколько ботов (10)
-    minHumans: MIN_HUMANS,        // сколько нужно живых игроков (5)
-    maxHumans: MAX_HUMANS,        // лимит живых игроков (30)
-    players: list,
-  });
+    countdown: phase === 'COUNTDOWN' ? countdown : null,
+    humanCount,
+    botCount: bots.length,
+    minHumans: MIN_HUMANS_TO_START,
+    maxHumans: MAX_HUMANS,
+    matchSeed,
+    players: serializePlayers(),
+  };
+  broadcast(payload);
 }
 
-function stopTimer() {
-  if (timer) clearInterval(timer);
-  timer = null;
-  countdown = COUNTDOWN_SEC;
-  if (phase === 'COUNTDOWN') phase = 'PRE_MATCH';
-}
-
-function checkStart() {
-  if (phase !== 'PRE_MATCH') return;
-  if (humans.size < MIN_HUMANS) return;
-
-  phase = 'COUNTDOWN';
-  countdown = COUNTDOWN_SEC;
-  sendState();
-
-  timer = setInterval(() => {
-    countdown -= 1;
-    if (humans.size < MIN_HUMANS) {
-      stopTimer();
-      sendState();
-      return;
-    }
-    if (countdown <= 0) {
-      clearInterval(timer);
-      timer = null;
-      phase = 'BUS';
-      broadcast({
-        type: 'START_BUS',
-        matchSeed: Math.floor(Math.random() * 1e6),
-        botCount: bots.length,
-        humanCount: humans.size,
-      });
-    }
-    sendState();
-  }, 1000);
-}
-
-// Лёгкое брожение ботов в пре-лобби, чтобы лобби не выглядело мёртвым
-setInterval(() => {
-  if (phase === 'BUS') return;
+function resetBotsForMatch() {
   for (const b of bots) {
-    b.yaw += (Math.random() - 0.5) * 0.6;
-    b.x = Math.max(-28, Math.min(28, b.x + Math.sin(b.yaw) * 0.45));
-    b.z = Math.max(-28, Math.min(28, b.z + Math.cos(b.yaw) * 0.45));
+    b.alive = true;
+    b.spectator = false;
   }
-}, 250);
+}
 
-wss.on('connection', (ws) => {
-  if (humans.size >= MAX_HUMANS) {
-    ws.send(JSON.stringify({ type: 'ROOM_FULL', maxHumans: MAX_HUMANS }));
-    ws.close(4000, 'Room full');
-    return;
-  }
-
-  const id = 'p_' + Math.random().toString(36).slice(2, 8);
-  humans.set(id, {
-    ws,
-    data: {
-      id,
-      name: 'Player',
-      isBot: false,
-      x: 0,
-      y: 0,
-      z: 0,
-      yaw: 0,
-      emote: null,
-    },
-  });
-
-  ws.send(JSON.stringify({ type: 'WELCOME', id }));
-  checkStart();
-  sendState();
-
-  ws.on('message', (buf) => {
-    try {
-      const msg = JSON.parse(buf.toString());
-      const p = humans.get(id);
-      if (!p) return;
-      if (msg.type === 'JOIN') p.data.name = msg.name || p.data.name;
-      if (msg.type === 'STATE') {
-        p.data.x = msg.x;
-        p.data.y = msg.y;
-        p.data.z = msg.z;
-        p.data.yaw = msg.yaw;
-        p.data.emote = msg.emote ?? null;
-      }
-      if (msg.type === 'BUILD') {
-        broadcast({ type: 'BUILD_SYNC', ownerId: id, ...msg.piece });
-      }
-    } catch {}
-  });
-
-  ws.on('close', () => {
-    humans.delete(id);
-    if (humans.size < MIN_HUMANS && phase === 'COUNTDOWN') {
-      stopTimer();
-    }
-    if (humans.size === 0) {
-      stopTimer();
-      phase = 'PRE_MATCH';
-    }
-    sendState();
-  });
-});
-
-setInterval(() => {
-  if (humans.size > 0) sendState();
-}, 100);
-
-console.log(`Server started on ${PORT} | bots=${BOT_COUNT}, minHumans=${MIN_HUMANS}, maxHumans=${MAX_HUMANS}`);
-// При JOIN:
-const inProgress = phase === 'BUS' || phase === 'IN_MATCH';
-const safeName = validateNick(msg.name) || `Player_${id.slice(-4)}`;
-clients.set(id, { id, ws, name: safeName, alive: !inProgress, spectator: inProgress, x: 0, y: 0, z: 0, yaw: 0 });
-ws.send(JSON.stringify({ type: 'WELCOME', id }));
-ws.send(JSON.stringify({ type: 'NICKNAME_RESULT', ok: true, name: safeName }));
-broadcast({ type: 'PLAYER_JOINED', id, name: safeName, spectator: inProgress });
-broadcastRoomState();
-
-// При LEAVE_ROOM / close (только этот игрок):
-const leaving = clients.get(id);
-clients.delete(id);
-if (leaving) {
+function removeClient(id, reason = 'CLOSE') {
+  const leaving = clients.get(id);
+  if (!leaving) return;
+  clients.delete(id);
+  console.log('[LEAVE]', id, leaving.name, reason, 'humans:', clients.size);
   broadcast({ type: 'PLAYER_LEFT', id, name: leaving.name });
+
+  if (phase === 'COUNTDOWN' && clients.size < MIN_HUMANS_TO_START) {
+    phase = 'PRE_MATCH';
+    countdown = PRE_MATCH_COUNTDOWN;
+  }
   broadcastRoomState();
 }
 
-// При PLAYER_WON (победа одного игрока -> 5 сек отсчёт -> авто-возврат в PRE_MATCH):
-if (!victoryTimer) {
-  phase = 'VICTORY_RESET';
-  broadcast({ type: 'MATCH_VICTORY', winnerName: winner.name, resetIn: 5 });
-  victoryTimer = setTimeout(() => {
-    victoryTimer = null;
-    phase = 'PRE_MATCH';
-    countdown = 15;
-    for (const p of clients.values()) { p.alive = true; p.spectator = false; }
-    broadcastRoomState();
-  }, 5000);
-}
+// Тик лобби и отсчёта старта (от 5 живых игроков)
+setInterval(() => {
+  const humanCount = clients.size;
+  if (phase === 'PRE_MATCH') {
+    if (humanCount >= MIN_HUMANS_TO_START) {
+      phase = 'COUNTDOWN';
+      countdown = PRE_MATCH_COUNTDOWN;
+      broadcastRoomState();
+    }
+    return;
+  }
+
+  if (phase === 'COUNTDOWN') {
+    if (humanCount < MIN_HUMANS_TO_START) {
+      phase = 'PRE_MATCH';
+      countdown = PRE_MATCH_COUNTDOWN;
+      broadcastRoomState();
+      return;
+    }
+    countdown -= 1;
+    if (countdown <= 0) {
+      phase = 'BUS';
+      matchSeed = Date.now();
+      resetBotsForMatch();
+      for (const p of clients.values()) {
+        p.alive = true;
+        p.spectator = false;
+      }
+      broadcast({ type: 'START_BUS', matchSeed });
+      broadcastRoomState();
+      setTimeout(() => {
+        if (phase === 'BUS') {
+          phase = 'IN_MATCH';
+          broadcastRoomState();
+        }
+      }, 6000);
+    } else {
+      broadcastRoomState();
+    }
+  }
+}, 1000);
+
+// Лёгкая синхронизация координат раз в 100 мс
+setInterval(() => {
+  if (clients.size === 0) return;
+  broadcast({
+    type: 'ROOM_STATE',
+    phase,
+    countdown: phase === 'COUNTDOWN' ? countdown : null,
+    humanCount: clients.size,
+    botCount: bots.length,
+    minHumans: MIN_HUMANS_TO_START,
+    maxHumans: MAX_HUMANS,
+    matchSeed,
+    players: serializePlayers(),
+  });
+}, 100);
+
 wss.on('connection', (ws, req) => {
   const id = crypto.randomUUID().slice(0, 8);
   console.log('[WS OPEN]', id, req.headers['x-forwarded-for'] || '');
 
   ws.on('message', (raw) => {
     let msg;
-    try { msg = JSON.parse(String(raw)); } catch { return; }
+    try {
+      msg = JSON.parse(String(raw));
+    } catch {
+      return;
+    }
 
     if (msg.type === 'JOIN') {
-      const player = clients.get(id);
-      console.log('[JOIN]', id, player?.name, 'humans:', clients.size);
+      if (clients.size >= MAX_HUMANS) {
+        ws.send(JSON.stringify({ type: 'ROOM_FULL' }));
+        return;
+      }
+      const inProgress = phase === 'BUS' || phase === 'IN_MATCH' || phase === 'VICTORY_RESET';
+      const safeName = sanitizeNick(msg.name, id);
+      const player = {
+        id,
+        ws,
+        name: safeName,
+        isBot: false,
+        alive: !inProgress,
+        spectator: inProgress,
+        x: 0,
+        y: 0,
+        z: 0,
+        yaw: 0,
+        emote: null,
+      };
+      clients.set(id, player);
+      console.log('[JOIN]', id, safeName, 'spectator:', inProgress, 'humans:', clients.size);
+
+      ws.send(JSON.stringify({ type: 'WELCOME', id }));
+      ws.send(JSON.stringify({ type: 'NICKNAME_RESULT', ok: true, name: safeName }));
+      broadcast({ type: 'PLAYER_JOINED', id, name: safeName, spectator: inProgress });
+      broadcastRoomState();
+      return;
     }
+
+    const player = clients.get(id);
+    if (!player) return;
+
+    if (msg.type === 'SET_NICKNAME') {
+      player.name = sanitizeNick(msg.name, id);
+      ws.send(JSON.stringify({ type: 'NICKNAME_RESULT', ok: true, name: player.name }));
+      broadcastRoomState();
+      return;
+    }
+
+    if (msg.type === 'STATE' && !player.spectator) {
+      player.x = Number(msg.x) || 0;
+      player.y = Number(msg.y) || 0;
+      player.z = Number(msg.z) || 0;
+      player.yaw = Number(msg.yaw) || 0;
+      player.emote = msg.emote ?? null;
+      return;
+    }
+
+    if (msg.type === 'REPORT_ELIMINATION') {
+      const victimClient = clients.get(msg.victimId);
+      const victimBot = bots.find((b) => b.id === msg.victimId);
+      if (victimClient) victimClient.alive = false;
+      if (victimBot) victimBot.alive = false;
+
+      broadcast({
+        type: 'KILL_FEED',
+        entry: {
+          id: crypto.randomUUID().slice(0, 8),
+          killerName: player.name,
+          victimName: victimClient?.name || victimBot?.name || 'Bot',
+          weapon: String(msg.weapon || 'AR'),
+        },
+      });
+      broadcastRoomState();
+      return;
+    }
+
+    if (msg.type === 'PLAYER_WON' && !victoryTimer) {
+      const winner = clients.get(msg.winnerId) || player;
+      phase = 'VICTORY_RESET';
+      console.log('[VICTORY]', winner.name, 'reset in', VICTORY_RESET_SECONDS, 's');
+      broadcast({
+        type: 'MATCH_VICTORY',
+        winnerName: winner.name,
+        resetIn: VICTORY_RESET_SECONDS,
+      });
+      broadcastRoomState();
+
+      victoryTimer = setTimeout(() => {
+        victoryTimer = null;
+        phase = 'PRE_MATCH';
+        countdown = PRE_MATCH_COUNTDOWN;
+        resetBotsForMatch();
+        for (const p of clients.values()) {
+          p.alive = true;
+          p.spectator = false;
+        }
+        console.log('[RESET] Back to PRE_MATCH');
+        broadcastRoomState();
+      }, VICTORY_RESET_SECONDS * 1000);
+      return;
+    }
+
     if (msg.type === 'LEAVE_ROOM') {
-      console.log('[LEAVE]', id, 'humans:', clients.size);
+      removeClient(id, 'LEAVE_ROOM');
+      try {
+        ws.close(1000, 'PLAYER_EXIT');
+      } catch {}
     }
   });
 
   ws.on('close', (code) => {
-    console.log('[WS CLOSE]', id, 'code:', code, 'humans:', clients.size);
+    console.log('[WS CLOSE]', id, 'code:', code);
+    removeClient(id, 'CLOSE');
   });
+
+  ws.on('error', (err) => {
+    console.error('[WS ERROR]', id, err?.message || err);
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`[SERVER] Listening on port ${PORT}`);
 });
