@@ -1,0 +1,196 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { WebSocketServer } from 'ws';
+
+const PORT = Number(process.env.PORT) || 10000;
+const ROOM_SIZE = 30;
+const DEV_HANDLES = new Set(['@superman100', 'superman100']);
+const ALLOWED_EMOTES = new Set(['wave', 'heart']);
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/health' || req.url === '/') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, roomSize: ROOM_SIZE }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+const wss = new WebSocketServer({ server });
+const clients = new Map();
+
+function broadcast(payload, exceptSid = null) {
+  const raw = JSON.stringify(payload);
+  for (const [id, c] of clients.entries()) {
+    if (id === exceptSid) continue;
+    if (c.ws.readyState === 1) c.ws.send(raw);
+  }
+}
+
+function clampCoord(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(ROOM_SIZE - 1, Math.floor(n)));
+}
+
+function normalizeHandle(raw, fallback) {
+  const cleaned = String(raw || '').trim().replace(/\s+/g, '');
+  if (!cleaned) return fallback;
+  return (cleaned.startsWith('@') ? cleaned : `@${cleaned}`).slice(0, 24);
+}
+
+function publicPlayer(p) {
+  return {
+    sid: p.sid,
+    aippyId: p.aippyId,
+    handle: p.handle,
+    isDev: p.isDev,
+    x: p.x,
+    y: p.y,
+    outfit: p.outfit,
+  };
+}
+
+wss.on('connection', (ws) => {
+  const sid = crypto.randomUUID().slice(0, 8);
+  const player = {
+    sid,
+    aippyId: null,
+    handle: `guest_${sid}`,
+    isDev: false,
+    x: 15,
+    y: 15,
+    outfit: 'default',
+    ws,
+    isAlive: true,
+  };
+  clients.set(sid, player);
+
+  ws.send(
+    JSON.stringify({
+      type: 'joined',
+      sid,
+      roomSize: ROOM_SIZE,
+      players: [...clients.values()].map(publicPlayer),
+    })
+  );
+  broadcast({ type: 'player_joined', player: publicPlayer(player) }, sid);
+
+  ws.on('pong', () => {
+    player.isAlive = true;
+  });
+
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'hello') {
+      player.handle = normalizeHandle(msg.handle, `guest_${sid}`);
+      const rawId = String(msg.aippyId || '').trim().slice(0, 64);
+      player.aippyId = rawId || player.aippyId;
+
+      const lowerHandle = player.handle.toLowerCase();
+      const lowerId = (player.aippyId || '').toLowerCase();
+      player.isDev = DEV_HANDLES.has(lowerHandle) || DEV_HANDLES.has(lowerId);
+
+      if (typeof msg.outfit === 'string' && msg.outfit.trim()) {
+        player.outfit = msg.outfit.trim().slice(0, 32);
+      }
+      broadcast({ type: 'player_updated', player: publicPlayer(player) });
+      return;
+    }
+
+    if (msg.type === 'move') {
+      player.x = clampCoord(msg.x);
+      player.y = clampCoord(msg.y);
+      broadcast({ type: 'moved', sid, x: player.x, y: player.y });
+      return;
+    }
+
+    if (msg.type === 'emote') {
+      const name = String(msg.name || '');
+      if (ALLOWED_EMOTES.has(name)) {
+        broadcast({ type: 'emote', sid, name });
+      }
+      return;
+    }
+
+    if (msg.type === 'chat') {
+      const text = String(msg.text || '').trim().slice(0, 200);
+      if (text) {
+        broadcast({
+          type: 'chat',
+          sid,
+          handle: player.handle,
+          isDev: player.isDev,
+          text,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'dm') {
+      const toSid = String(msg.toSid || '');
+      const text = String(msg.text || '').trim().slice(0, 200);
+      const target = clients.get(toSid);
+      if (target && text && target.ws.readyState === 1) {
+        target.ws.send(
+          JSON.stringify({
+            type: 'dm',
+            fromSid: sid,
+            fromHandle: player.handle,
+            isDev: player.isDev,
+            text,
+          })
+        );
+      }
+      return;
+    }
+
+    if (msg.type === 'dev_action' && player.isDev) {
+      if (msg.action === 'announce') {
+        const text = String(msg.text || '').trim().slice(0, 160);
+        if (text) broadcast({ type: 'system', text: `[DEV] ${text}` });
+      }
+      if (msg.action === 'teleport_all') {
+        const x = clampCoord(msg.x);
+        const y = clampCoord(msg.y);
+        for (const p of clients.values()) {
+          p.x = x;
+          p.y = y;
+        }
+        broadcast({ type: 'teleported_all', x, y });
+      }
+    }
+  });
+
+  ws.on('close', () => {
+    clients.delete(sid);
+    broadcast({ type: 'player_left', sid });
+  });
+});
+
+const heartbeat = setInterval(() => {
+  for (const [sid, p] of clients.entries()) {
+    if (!p.isAlive) {
+      p.ws.terminate();
+      clients.delete(sid);
+      broadcast({ type: 'player_left', sid });
+      continue;
+    }
+    p.isAlive = false;
+    p.ws.ping();
+  }
+}, 30000);
+
+server.on('close', () => clearInterval(heartbeat));
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Room WS server listening on :${PORT}`);
+});
