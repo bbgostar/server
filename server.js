@@ -26,6 +26,12 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server });
 const clients = new Map();
+const mutedUntil = new Map();  // key: aippyId || handle -> timestamp
+const bannedUntil = new Map(); // key: aippyId || handle -> timestamp
+
+function playerKey(p) {
+  return String(p.aippyId || p.handle || p.sid).toLowerCase();
+}
 
 function broadcast(payload, exceptSid = null) {
   const raw = JSON.stringify(payload);
@@ -64,7 +70,20 @@ function sanitizeOutfit(raw) {
   }
 
   const out = {};
-  for (const key of ['preset', 'face', 'top', 'bottom', 'shoes', 'hat', 'accessory']) {
+  for (const key of [
+    'preset',
+    'face',
+    'hair',
+    'hairStyle',
+    'hairColor',
+    'eyes',
+    'skin',
+    'top',
+    'bottom',
+    'shoes',
+    'hat',
+    'accessory',
+  ]) {
     if (typeof raw[key] === 'string' && raw[key].trim()) {
       out[key] = raw[key].trim().slice(0, 32);
     }
@@ -83,6 +102,7 @@ function sanitizeOutfit(raw) {
 }
 
 function publicPlayer(p) {
+  const muteExp = mutedUntil.get(playerKey(p)) || 0;
   return {
     sid: p.sid,
     aippyId: p.aippyId,
@@ -94,6 +114,8 @@ function publicPlayer(p) {
     facing: p.facing,
     outfit: p.outfit,
     isAfk: Boolean(p.isAfk),
+    isTyping: Boolean(p.isTyping),
+    isMuted: muteExp > Date.now() && !p.isDev,
   };
 }
 
@@ -103,6 +125,14 @@ function touchActivity(player, now = Date.now()) {
     player.isAfk = false;
     player.lastAfkBroadcastAt = now;
     broadcast({ type: 'player_afk', sid: player.sid, isAfk: false });
+  }
+}
+
+function setTyping(player, nextTyping) {
+  const val = Boolean(nextTyping);
+  if (player.isTyping !== val) {
+    player.isTyping = val;
+    broadcast({ type: 'typing', sid: player.sid, isTyping: val }, player.sid);
   }
 }
 
@@ -126,6 +156,7 @@ wss.on('connection', (ws) => {
     facing: 'SE',
     outfit: 'default',
     isAfk: false,
+    isTyping: false,
     lastActiveAt: now,
     lastAfkBroadcastAt: 0,
     ws,
@@ -177,6 +208,23 @@ wss.on('connection', (ws) => {
       const lowerId = (player.aippyId || '').toLowerCase();
       player.isDev = DEV_HANDLES.has(lowerHandle) || DEV_HANDLES.has(lowerId);
 
+      // Проверка временного бана/кика
+      const key = playerKey(player);
+      const banExp = bannedUntil.get(key) || 0;
+      if (banExp > msgNow && !player.isDev) {
+        ws.send(
+          JSON.stringify({
+            type: 'kicked',
+            until: banExp,
+            reason: 'Вы временно заблокированы в комнате',
+          })
+        );
+        ws.close(4003, 'temp_banned');
+        clients.delete(sid);
+        broadcast({ type: 'player_left', sid });
+        return;
+      }
+
       const outfit = sanitizeOutfit(msg.outfit);
       if (outfit !== null) {
         player.outfit = outfit;
@@ -193,6 +241,13 @@ wss.on('connection', (ws) => {
         touchActivity(player, msgNow);
         broadcast({ type: 'player_updated', player: publicPlayer(player) });
       }
+      return;
+    }
+
+    if (msg.type === 'typing') {
+      const isTyping = Boolean(msg.isTyping);
+      if (isTyping) touchActivity(player, msgNow);
+      setTyping(player, isTyping);
       return;
     }
 
@@ -228,9 +283,24 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'chat') {
+      const muteExp = mutedUntil.get(playerKey(player)) || 0;
+      if (muteExp > msgNow && !player.isDev) {
+        const minLeft = Math.ceil((muteExp - msgNow) / 60000);
+        ws.send(
+          JSON.stringify({
+            type: 'muted',
+            until: muteExp,
+            text: `Вы в муте (осталось ${minLeft} мин)`,
+          })
+        );
+        setTyping(player, false);
+        return;
+      }
+
       const text = String(msg.text || '').trim().slice(0, 200);
       if (text) {
         touchActivity(player, msgNow);
+        setTyping(player, false);
         broadcast({
           type: 'chat',
           sid,
@@ -243,6 +313,19 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'dm') {
+      const muteExp = mutedUntil.get(playerKey(player)) || 0;
+      if (muteExp > msgNow && !player.isDev) {
+        const minLeft = Math.ceil((muteExp - msgNow) / 60000);
+        ws.send(
+          JSON.stringify({
+            type: 'muted',
+            until: muteExp,
+            text: `Вы в муте (осталось ${minLeft} мин)`,
+          })
+        );
+        return;
+      }
+
       const toSid = String(msg.toSid || '');
       const text = String(msg.text || '').trim().slice(0, 200);
       const target = clients.get(toSid);
@@ -263,10 +346,12 @@ wss.on('connection', (ws) => {
 
     if (msg.type === 'dev_action' && player.isDev) {
       touchActivity(player, msgNow);
+
       if (msg.action === 'announce') {
         const text = String(msg.text || '').trim().slice(0, 160);
         if (text) broadcast({ type: 'system', text: `[DEV] ${text}` });
       }
+
       if (msg.action === 'teleport_all') {
         const x = clampCoord(msg.x);
         const y = clampCoord(msg.y);
@@ -276,6 +361,53 @@ wss.on('connection', (ws) => {
           p.seatId = null;
         }
         broadcast({ type: 'teleported_all', x, y });
+      }
+
+      if (msg.action === 'mute') {
+        const target = clients.get(String(msg.targetSid || ''));
+        if (!target || target.isDev) return;
+        const mins = Math.max(0, Math.min(1440, Number(msg.durationMin) || 0));
+        const key = playerKey(target);
+        if (mins === 0) {
+          mutedUntil.delete(key);
+          target.ws.send(JSON.stringify({ type: 'system', text: 'Мут снят.' }));
+          ws.send(JSON.stringify({ type: 'system', text: `Размучен ${target.handle}` }));
+          broadcast({ type: 'player_updated', player: publicPlayer(target) });
+        } else {
+          const until = msgNow + mins * 60 * 1000;
+          mutedUntil.set(key, until);
+          setTyping(target, false);
+          target.ws.send(
+            JSON.stringify({ type: 'muted', until, text: `Вы получили мут на ${mins} мин.` })
+          );
+          ws.send(JSON.stringify({ type: 'system', text: `Замучен ${target.handle} на ${mins} мин` }));
+          broadcast({ type: 'player_updated', player: publicPlayer(target) });
+        }
+      }
+
+      if (msg.action === 'kick') {
+        const target = clients.get(String(msg.targetSid || ''));
+        if (!target || target.isDev) return;
+        const mins = Math.max(0, Math.min(1440, Number(msg.durationMin) || 0));
+        const until = mins > 0 ? msgNow + mins * 60 * 1000 : 0;
+        if (until > 0) bannedUntil.set(playerKey(target), until);
+
+        target.ws.send(
+          JSON.stringify({
+            type: 'kicked',
+            until,
+            reason: mins > 0 ? `Кик на ${mins} мин` : 'Кикнут модератором',
+          })
+        );
+        target.ws.close(4002, 'kicked');
+        clients.delete(target.sid);
+        broadcast({ type: 'player_left', sid: target.sid });
+        ws.send(
+          JSON.stringify({
+            type: 'system',
+            text: `Кикнут ${target.handle}${mins ? ` (${mins} мин)` : ''}`,
+          })
+        );
       }
     }
   });
