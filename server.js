@@ -4,13 +4,20 @@ import { WebSocketServer } from 'ws';
 
 const PORT = Number(process.env.PORT) || 10000;
 const ROOM_SIZE = 30;
+const MAX_PLAYERS = 30;
 const DEV_HANDLES = new Set(['@superman100', 'superman100']);
 const ALLOWED_EMOTES = new Set(['wave', 'heart']);
+const ALLOWED_FACINGS = new Set(['NE', 'SE', 'SW', 'NW']);
+
+const AFK_AFTER_MS = 10 * 60 * 1000;
+const KICK_AFTER_MS = 20 * 60 * 1000;
+const AFK_CHECK_INTERVAL_MS = 15 * 1000;
+const ACTIVITY_BROADCAST_COOLDOWN_MS = 3 * 1000;
 
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, roomSize: ROOM_SIZE }));
+    res.end(JSON.stringify({ ok: true, roomSize: ROOM_SIZE, online: clients.size }));
     return;
   }
   res.writeHead(404);
@@ -40,6 +47,41 @@ function normalizeHandle(raw, fallback) {
   return (cleaned.startsWith('@') ? cleaned : `@${cleaned}`).slice(0, 24);
 }
 
+function sanitizeColor(val) {
+  if (typeof val !== 'string') return undefined;
+  const s = val.trim();
+  if (/^#[0-9a-fA-F]{3,8}$/.test(s)) return s;
+  return undefined;
+}
+
+function sanitizeOutfit(raw) {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().slice(0, 32);
+    return trimmed || 'default';
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+
+  const out = {};
+  for (const key of ['preset', 'face', 'top', 'bottom', 'shoes', 'hat', 'accessory']) {
+    if (typeof raw[key] === 'string' && raw[key].trim()) {
+      out[key] = raw[key].trim().slice(0, 32);
+    }
+  }
+
+  if (raw.colors && typeof raw.colors === 'object' && !Array.isArray(raw.colors)) {
+    const colors = {};
+    for (const key of ['skin', 'hair', 'top', 'bottom', 'shoes', 'hat', 'accessory']) {
+      const c = sanitizeColor(raw.colors[key]);
+      if (c) colors[key] = c;
+    }
+    if (Object.keys(colors).length > 0) out.colors = colors;
+  }
+
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function publicPlayer(p) {
   return {
     sid: p.sid,
@@ -48,12 +90,31 @@ function publicPlayer(p) {
     isDev: p.isDev,
     x: p.x,
     y: p.y,
+    seatId: p.seatId,
+    facing: p.facing,
     outfit: p.outfit,
+    isAfk: Boolean(p.isAfk),
   };
 }
 
+function touchActivity(player, now = Date.now()) {
+  player.lastActiveAt = now;
+  if (player.isAfk) {
+    player.isAfk = false;
+    player.lastAfkBroadcastAt = now;
+    broadcast({ type: 'player_afk', sid: player.sid, isAfk: false });
+  }
+}
+
 wss.on('connection', (ws) => {
+  if (clients.size >= MAX_PLAYERS) {
+    ws.send(JSON.stringify({ type: 'error', code: 'room_full', text: 'Комната заполнена (30/30)' }));
+    ws.close(4000, 'room_full');
+    return;
+  }
+
   const sid = crypto.randomUUID().slice(0, 8);
+  const now = Date.now();
   const player = {
     sid,
     aippyId: null,
@@ -61,7 +122,12 @@ wss.on('connection', (ws) => {
     isDev: false,
     x: 15,
     y: 15,
+    seatId: null,
+    facing: 'SE',
     outfit: 'default',
+    isAfk: false,
+    lastActiveAt: now,
+    lastAfkBroadcastAt: 0,
     ws,
     isAlive: true,
   };
@@ -72,6 +138,7 @@ wss.on('connection', (ws) => {
       type: 'joined',
       sid,
       roomSize: ROOM_SIZE,
+      maxPlayers: MAX_PLAYERS,
       players: [...clients.values()].map(publicPlayer),
     })
   );
@@ -90,6 +157,17 @@ wss.on('connection', (ws) => {
     }
     if (!msg || typeof msg.type !== 'string') return;
 
+    const msgNow = Date.now();
+
+    if (msg.type === 'activity') {
+      if (player.isAfk && msgNow - player.lastAfkBroadcastAt < ACTIVITY_BROADCAST_COOLDOWN_MS) {
+        player.lastActiveAt = msgNow;
+        return;
+      }
+      touchActivity(player, msgNow);
+      return;
+    }
+
     if (msg.type === 'hello') {
       player.handle = normalizeHandle(msg.handle, `guest_${sid}`);
       const rawId = String(msg.aippyId || '').trim().slice(0, 64);
@@ -99,23 +177,51 @@ wss.on('connection', (ws) => {
       const lowerId = (player.aippyId || '').toLowerCase();
       player.isDev = DEV_HANDLES.has(lowerHandle) || DEV_HANDLES.has(lowerId);
 
-      if (typeof msg.outfit === 'string' && msg.outfit.trim()) {
-        player.outfit = msg.outfit.trim().slice(0, 32);
+      const outfit = sanitizeOutfit(msg.outfit);
+      if (outfit !== null) {
+        player.outfit = outfit;
       }
+      touchActivity(player, msgNow);
       broadcast({ type: 'player_updated', player: publicPlayer(player) });
+      return;
+    }
+
+    if (msg.type === 'outfit' || msg.type === 'update_outfit') {
+      const outfit = sanitizeOutfit(msg.outfit);
+      if (outfit !== null) {
+        player.outfit = outfit;
+        touchActivity(player, msgNow);
+        broadcast({ type: 'player_updated', player: publicPlayer(player) });
+      }
       return;
     }
 
     if (msg.type === 'move') {
       player.x = clampCoord(msg.x);
       player.y = clampCoord(msg.y);
-      broadcast({ type: 'moved', sid, x: player.x, y: player.y });
+      player.seatId =
+        typeof msg.seatId === 'string' && msg.seatId.trim()
+          ? msg.seatId.trim().slice(0, 32)
+          : null;
+      if (typeof msg.facing === 'string' && ALLOWED_FACINGS.has(msg.facing)) {
+        player.facing = msg.facing;
+      }
+      touchActivity(player, msgNow);
+      broadcast({
+        type: 'moved',
+        sid,
+        x: player.x,
+        y: player.y,
+        seatId: player.seatId,
+        facing: player.facing,
+      });
       return;
     }
 
     if (msg.type === 'emote') {
       const name = String(msg.name || '');
       if (ALLOWED_EMOTES.has(name)) {
+        touchActivity(player, msgNow);
         broadcast({ type: 'emote', sid, name });
       }
       return;
@@ -124,6 +230,7 @@ wss.on('connection', (ws) => {
     if (msg.type === 'chat') {
       const text = String(msg.text || '').trim().slice(0, 200);
       if (text) {
+        touchActivity(player, msgNow);
         broadcast({
           type: 'chat',
           sid,
@@ -140,6 +247,7 @@ wss.on('connection', (ws) => {
       const text = String(msg.text || '').trim().slice(0, 200);
       const target = clients.get(toSid);
       if (target && text && target.ws.readyState === 1) {
+        touchActivity(player, msgNow);
         target.ws.send(
           JSON.stringify({
             type: 'dm',
@@ -154,6 +262,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'dev_action' && player.isDev) {
+      touchActivity(player, msgNow);
       if (msg.action === 'announce') {
         const text = String(msg.text || '').trim().slice(0, 160);
         if (text) broadcast({ type: 'system', text: `[DEV] ${text}` });
@@ -164,6 +273,7 @@ wss.on('connection', (ws) => {
         for (const p of clients.values()) {
           p.x = x;
           p.y = y;
+          p.seatId = null;
         }
         broadcast({ type: 'teleported_all', x, y });
       }
@@ -175,6 +285,32 @@ wss.on('connection', (ws) => {
     broadcast({ type: 'player_left', sid });
   });
 });
+
+const afkWatcher = setInterval(() => {
+  const now = Date.now();
+  for (const [sid, p] of clients.entries()) {
+    if (p.ws.readyState !== 1) continue;
+    const idle = now - p.lastActiveAt;
+
+    if (idle >= KICK_AFTER_MS) {
+      try {
+        p.ws.send(JSON.stringify({ type: 'afk_kick', reason: 'afk_timeout' }));
+      } catch {
+        // ignore send error on closing socket
+      }
+      p.ws.close(4001, 'afk_timeout');
+      clients.delete(sid);
+      broadcast({ type: 'player_left', sid });
+      continue;
+    }
+
+    if (!p.isAfk && idle >= AFK_AFTER_MS) {
+      p.isAfk = true;
+      p.lastAfkBroadcastAt = now;
+      broadcast({ type: 'player_afk', sid, isAfk: true });
+    }
+  }
+}, AFK_CHECK_INTERVAL_MS);
 
 const heartbeat = setInterval(() => {
   for (const [sid, p] of clients.entries()) {
@@ -189,7 +325,10 @@ const heartbeat = setInterval(() => {
   }
 }, 30000);
 
-server.on('close', () => clearInterval(heartbeat));
+server.on('close', () => {
+  clearInterval(heartbeat);
+  clearInterval(afkWatcher);
+});
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Room WS server listening on :${PORT}`);
