@@ -22,6 +22,51 @@ const EMPTY_EMOTE_STATE = Object.freeze({
   startedAt: 0,
 });
 
+const OUTFIT_STRING_KEYS = [
+  'preset',
+  'face',
+  'hair',
+  'hairStyle',
+  'hairColor',
+  'eyes',
+  'skin',
+  'top',
+  'bottom',
+  'shoes',
+  'hat',
+  'accessory',
+  'glasses',
+  'chain',
+  'necklace',
+  'earrings',
+  'bracelet',
+  'watch',
+  'bag',
+  'scarf',
+  'gloves',
+  'mask',
+];
+
+const OUTFIT_COLOR_KEYS = [
+  'skin',
+  'hair',
+  'top',
+  'bottom',
+  'shoes',
+  'hat',
+  'accessory',
+  'glasses',
+  'chain',
+  'necklace',
+  'earrings',
+  'bracelet',
+  'watch',
+  'bag',
+  'scarf',
+  'gloves',
+  'mask',
+];
+
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -78,30 +123,62 @@ function sanitizeOutfit(raw) {
   }
 
   const out = {};
-  for (const key of [
-    'preset',
-    'face',
-    'hair',
-    'hairStyle',
-    'hairColor',
-    'eyes',
-    'skin',
-    'top',
-    'bottom',
-    'shoes',
-    'hat',
-    'accessory',
-  ]) {
+  for (const key of OUTFIT_STRING_KEYS) {
     if (typeof raw[key] === 'string' && raw[key].trim()) {
       out[key] = raw[key].trim().slice(0, 32);
     }
   }
 
+  if (Array.isArray(raw.accessories)) {
+    const list = [];
+    const seen = new Set();
+    for (const item of raw.accessories) {
+      if (typeof item !== 'string') continue;
+      const cleaned = item.trim().slice(0, 32);
+      if (!cleaned || seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      list.push(cleaned);
+      if (list.length >= 16) break;
+    }
+    if (list.length > 0) out.accessories = list;
+  } else if (raw.accessories && typeof raw.accessories === 'object') {
+    const map = {};
+    let count = 0;
+    for (const [slot, val] of Object.entries(raw.accessories)) {
+      if (count >= 16) break;
+      const cleanSlot = String(slot || '').trim().slice(0, 24);
+      if (!cleanSlot) continue;
+      if (typeof val === 'string' && val.trim()) {
+        map[cleanSlot] = val.trim().slice(0, 32);
+        count++;
+      } else if (Array.isArray(val)) {
+        const vals = val
+          .filter((v) => typeof v === 'string' && v.trim())
+          .map((v) => v.trim().slice(0, 32))
+          .slice(0, 8);
+        if (vals.length > 0) {
+          map[cleanSlot] = vals;
+          count++;
+        }
+      }
+    }
+    if (Object.keys(map).length > 0) out.accessories = map;
+  }
+
   if (raw.colors && typeof raw.colors === 'object' && !Array.isArray(raw.colors)) {
     const colors = {};
-    for (const key of ['skin', 'hair', 'top', 'bottom', 'shoes', 'hat', 'accessory']) {
+    for (const key of OUTFIT_COLOR_KEYS) {
       const c = sanitizeColor(raw.colors[key]);
       if (c) colors[key] = c;
+    }
+    if (raw.colors.accessories && typeof raw.colors.accessories === 'object' && !Array.isArray(raw.colors.accessories)) {
+      const accColors = {};
+      for (const [k, v] of Object.entries(raw.colors.accessories)) {
+        const cleanKey = String(k || '').trim().slice(0, 24);
+        const c = sanitizeColor(v);
+        if (cleanKey && c) accColors[cleanKey] = c;
+      }
+      if (Object.keys(accColors).length > 0) colors.accessories = accColors;
     }
     if (Object.keys(colors).length > 0) out.colors = colors;
   }
