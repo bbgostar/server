@@ -7,12 +7,20 @@ const ROOM_SIZE = 30;
 const MAX_PLAYERS = 30;
 const DEV_HANDLES = new Set(['@superman100', 'superman100']);
 const ALLOWED_EMOTES = new Set(['wave', 'heart']);
+const ALLOWED_DANCES = new Set(['groove', 'shuffle', 'spin_wave']);
 const ALLOWED_FACINGS = new Set(['NE', 'SE', 'SW', 'NW']);
 
 const AFK_AFTER_MS = 10 * 60 * 1000;
 const KICK_AFTER_MS = 20 * 60 * 1000;
 const AFK_CHECK_INTERVAL_MS = 15 * 1000;
 const ACTIVITY_BROADCAST_COOLDOWN_MS = 3 * 1000;
+const EMOTE_COOLDOWN_MS = 250;
+
+const EMPTY_EMOTE_STATE = Object.freeze({
+  type: null,
+  active: false,
+  startedAt: 0,
+});
 
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
@@ -113,10 +121,23 @@ function publicPlayer(p) {
     seatId: p.seatId,
     facing: p.facing,
     outfit: p.outfit,
+    emoteState: p.emoteState || EMPTY_EMOTE_STATE,
     isAfk: Boolean(p.isAfk),
     isTyping: Boolean(p.isTyping),
     isMuted: muteExp > Date.now() && !p.isDev,
   };
+}
+
+function clearDanceState(player, forceBroadcast = false) {
+  const hadActive = Boolean(player.emoteState && player.emoteState.active);
+  if (!hadActive && !forceBroadcast) return;
+  player.emoteState = { ...EMPTY_EMOTE_STATE };
+  broadcast({
+    type: 'emote_state',
+    sid: player.sid,
+    handle: player.handle,
+    emoteState: player.emoteState,
+  });
 }
 
 function touchActivity(player, now = Date.now()) {
@@ -155,6 +176,8 @@ wss.on('connection', (ws) => {
     seatId: null,
     facing: 'SE',
     outfit: 'default',
+    emoteState: { ...EMPTY_EMOTE_STATE },
+    lastEmoteAt: 0,
     isAfk: false,
     isTyping: false,
     lastActiveAt: now,
@@ -261,6 +284,7 @@ wss.on('connection', (ws) => {
       if (typeof msg.facing === 'string' && ALLOWED_FACINGS.has(msg.facing)) {
         player.facing = msg.facing;
       }
+      clearDanceState(player);
       touchActivity(player, msgNow);
       broadcast({
         type: 'moved',
@@ -273,12 +297,50 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    if (msg.type === 'emote') {
-      const name = String(msg.name || '');
-      if (ALLOWED_EMOTES.has(name)) {
-        touchActivity(player, msgNow);
-        broadcast({ type: 'emote', sid, name });
+    if (msg.type === 'emote' || msg.type === 'emote_burst') {
+      const name = String(msg.name || msg.emote || '');
+      if (!ALLOWED_EMOTES.has(name)) return;
+      if (msgNow - player.lastEmoteAt < EMOTE_COOLDOWN_MS) return;
+      player.lastEmoteAt = msgNow;
+      touchActivity(player, msgNow);
+      broadcast({
+        type: 'emote_burst',
+        sid,
+        handle: player.handle,
+        emote: name,
+        ts: msgNow,
+      });
+      return;
+    }
+
+    if (msg.type === 'emote_state') {
+      if (msgNow - player.lastEmoteAt < EMOTE_COOLDOWN_MS) return;
+      player.lastEmoteAt = msgNow;
+
+      const rawState =
+        msg.emoteState && typeof msg.emoteState === 'object' ? msg.emoteState : msg;
+      const requestedType = typeof rawState.type === 'string' ? rawState.type : null;
+      const wantsActive = Boolean(rawState.active) && requestedType !== null;
+
+      if (!wantsActive || !ALLOWED_DANCES.has(requestedType)) {
+        clearDanceState(player, true);
+        return;
       }
+
+      const prev = player.emoteState || EMPTY_EMOTE_STATE;
+      const sameDance = prev.active && prev.type === requestedType;
+      player.emoteState = {
+        type: requestedType,
+        active: true,
+        startedAt: sameDance && prev.startedAt ? prev.startedAt : msgNow,
+      };
+      touchActivity(player, msgNow);
+      broadcast({
+        type: 'emote_state',
+        sid,
+        handle: player.handle,
+        emoteState: player.emoteState,
+      });
       return;
     }
 
@@ -359,6 +421,7 @@ wss.on('connection', (ws) => {
           p.x = x;
           p.y = y;
           p.seatId = null;
+          p.emoteState = { ...EMPTY_EMOTE_STATE };
         }
         broadcast({ type: 'teleported_all', x, y });
       }
@@ -439,6 +502,7 @@ const afkWatcher = setInterval(() => {
     if (!p.isAfk && idle >= AFK_AFTER_MS) {
       p.isAfk = true;
       p.lastAfkBroadcastAt = now;
+      clearDanceState(p);
       broadcast({ type: 'player_afk', sid, isAfk: true });
     }
   }
